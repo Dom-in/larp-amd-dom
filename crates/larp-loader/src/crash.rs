@@ -399,6 +399,22 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    if let Some(hook) = UNHANDLED_HOOK.get() {
+        // SAFETY: as above.
+        let at = unsafe { (*(*info).ExceptionRecord).ExceptionAddress } as usize;
+        hook(&locate(at));
+    }
+}
+
+/// Called by [`report_unhandled`] after its report, on the thread whose
+/// exception ends the process, with where it happened (`module+0xoffset`).
+static UNHANDLED_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Sets the function [`report_unhandled`] calls on the faulting thread
+/// (once; later calls are ignored). It runs while the process dies: it
+/// must not wait for locks other threads may hold.
+pub fn on_unhandled(hook: fn(location: &str)) {
+    let _ = UNHANDLED_HOOK.set(hook);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

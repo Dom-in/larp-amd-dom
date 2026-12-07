@@ -137,8 +137,19 @@ pub fn run(
             _ if larp_hle::modules::gameinput::playstation_pad_present() => {
                 Some(larp_game::prompts::Style::PlayStation)
             }
+            // No pad to hold: the keyboard's keys, as the docs say `auto` does.
+            _ if !larp_hle::modules::gameinput::xinput_pad_present()
+                && larp_hle::modules::gameinput::mouse::mnk_enabled() =>
+            {
+                Some(larp_game::prompts::Style::KeyCaps)
+            }
             _ => None,
         };
+        // Key caps name the keys the player presses: the bindings of the
+        // mouse and keyboard in use (`controls.ini`), not the stand-in pad's.
+        if style == Some(larp_game::prompts::Style::KeyCaps) && !larp_hle::modules::gameinput::mnk::enabled() {
+            larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+        }
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
@@ -170,6 +181,7 @@ pub fn run(
         );
     }
     larp_loader::report_crashes();
+    larp_loader::on_unhandled(larp_hle::modules::d3d12x::note_crash);
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();

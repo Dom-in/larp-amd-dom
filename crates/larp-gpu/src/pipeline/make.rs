@@ -132,7 +132,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        if let Some(why) = left_out(&self.shaders) {
+        if let Some(why) = left_out(&self.shaders).or_else(|| super::crashes::left_out(&self.key)) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -140,17 +140,13 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
+        let host = || {
+            // Should the driver's compiler crash in here, the crash report
+            // names this pipeline and later starts leave it out.
+            let _compiling = super::crashes::compiling(&self.key, || {
+                self.shaders.iter().map(|s| format!("{}:{}", s.hash, s.stage)).collect::<Vec<_>>().join(",")
+            });
+            self.make_host()
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -217,6 +213,23 @@ impl Pending {
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
+        }
+    }
+
+    /// The host's pipeline for it (compiled by the driver, or read from its
+    /// blob).
+    fn make_host(&self) -> Option<HostPipeline> {
+        match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
         }
     }
 
@@ -1607,18 +1620,58 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// The next pipeline worker `index` of `workers` makes ([`role`]), and
-/// whether it is of the rest; `None` when the worker is to end.
+/// whether it is of the rest; `None` when the worker is to end. A pipeline
+/// taken is counted in [`ADMITTED`] (the caller gives it back with
+/// [`release`] once made). Only what a draw or dispatch asks for is taken
+/// whatever the memory; the rest waits for the compile memory guard
+/// ([`admits`]), checked here, under the queue's lock, so that no two
+/// workers are admitted on the same look and an idle worker holds no place.
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
+    let reserve = compile_reserve();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held: Option<(Instant, Instant)> = None;
     loop {
         let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
         if role == Role::Leave {
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any) {
+        let in_flight = ADMITTED.load(Ordering::Relaxed);
+        let asked_for = queue.requested.iter().any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        let room = asked_for || admits(in_flight, (in_flight > 0).then(crate::host::available_commit).flatten(), reserve);
+        if room && let Some(job) = queue.pop(role == Role::Any) {
+            ADMITTED.fetch_add(1, Ordering::Relaxed);
+            if let Some((since, _)) = held {
+                HELD_NS.fetch_add(u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
             return Some(job);
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if room {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            held = None;
+            continue;
+        }
+        // Work may be queued but memory is short: look again shortly (a
+        // finished compile or a draw's ask also wakes this).
+        let now = Instant::now();
+        match held {
+            None => {
+                HOLDS.fetch_add(1, Ordering::Relaxed);
+                held = Some((now, now));
+            }
+            Some((since, said)) if now - said >= Duration::from_secs(30) => {
+                tracing::info!(
+                    worker = index,
+                    running = in_flight,
+                    free_commit_mb = crate::host::available_commit().unwrap_or(0) >> 20,
+                    reserve_mb = reserve >> 20,
+                    held_s = (now - since).as_secs(),
+                    "host pipeline workers: compile held by the memory guard (LARP_COMPILE_RESERVE_MB)"
+                );
+                held = Some((since, now));
+            }
+            Some(_) => {}
+        }
+        queue = AVAILABLE.wait_timeout(queue, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -1650,6 +1703,53 @@ fn worker_count() -> usize {
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }
+
+/// Pipelines taken by workers ([`next`]) and not yet made.
+static ADMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// The compile memory guard's reserve in bytes (`LARP_COMPILE_RESERVE_MB`,
+/// default 4096; `0` turns the guard off). A worker starts a further
+/// compile only while the system's free commit stays above this plus
+/// [`COMPILE_COST`]. Without it, up to 24 driver compiles run side by side
+/// whatever the memory, and during a cold compile storm AMD's compiler
+/// fails with `LLVM ERROR: out of memory` (seen in LeoIV, the Leonardo
+/// fork, on an RX 9070 with 32 GB: 1,363 pipelines queued, 20.7 GB private,
+/// 89 % memory load, exit 0xC0000409).
+fn compile_reserve() -> u64 {
+    static RESERVE: OnceLock<u64> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let mb = parse_compile_reserve(std::env::var("LARP_COMPILE_RESERVE_MB").ok().as_deref());
+        tracing::info!(mb, "host pipeline workers: compile memory guard (LARP_COMPILE_RESERVE_MB, 0 = off)");
+        mb << 20
+    })
+}
+
+fn parse_compile_reserve(v: Option<&str>) -> u64 {
+    const DEFAULT_MB: u64 = 4096;
+    v.and_then(|s| s.trim().parse::<u64>().ok()).map_or(DEFAULT_MB, |mb| mb.min(1 << 20))
+}
+
+/// What one more driver compile may need at its peak, in bytes. The
+/// average is about 0.5 GB a worker; the AMD compiler's peaks are higher.
+const COMPILE_COST: u64 = 1 << 30;
+
+/// Whether one more compile may start with `in_flight` running and
+/// `free_commit` bytes of commit left. Always with none running, so the
+/// guard can slow compiles down but never stop them: LeoIV's first guard,
+/// which could hold every compile, left the world undrawn and deadlocked
+/// the title (work whose pipeline was held never signalled its fence).
+fn admits(in_flight: u64, free_commit: Option<u64>, reserve: u64) -> bool {
+    in_flight == 0 || reserve == 0 || free_commit.is_none_or(|free| free >= reserve.saturating_add(COMPILE_COST))
+}
+
+/// Gives back what [`next`] counted in [`ADMITTED`].
+fn release() {
+    ADMITTED.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// How often a worker was held by the guard, and for how long in all (ns).
+static HOLDS: AtomicU64 = AtomicU64::new(0);
+static HELD_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
@@ -1709,6 +1809,7 @@ fn workers() -> bool {
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        release();
                         p.maker.store(0, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -1764,6 +1865,15 @@ fn say_drained() {
             waiting_for_translations_s =
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
+        );
+    }
+    let holds = HOLDS.swap(0, Ordering::Relaxed);
+    if holds > 0 {
+        tracing::info!(
+            holds,
+            held_s = HELD_NS.swap(0, Ordering::Relaxed) / 1_000_000_000,
+            free_commit_mb = crate::host::available_commit().unwrap_or(0) >> 20,
+            "host pipeline workers: the compile memory guard held compiles while memory was short"
         );
     }
 }
@@ -1925,6 +2035,31 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn compile_reserve_parsing() {
+        assert_eq!(parse_compile_reserve(None), 4096);
+        assert_eq!(parse_compile_reserve(Some("0")), 0);
+        assert_eq!(parse_compile_reserve(Some(" 6144 ")), 6144);
+        assert_eq!(parse_compile_reserve(Some("lots")), 4096);
+        assert_eq!(parse_compile_reserve(Some("-1")), 4096);
+    }
+
+    #[test]
+    fn compile_guard_never_stops_everything() {
+        const GIB: u64 = 1 << 30;
+        let reserve = 4 * GIB;
+        // Nothing running: always one, however short memory is.
+        assert!(admits(0, Some(0), reserve));
+        // Room for one more above the reserve.
+        assert!(admits(7, Some(reserve + COMPILE_COST), reserve));
+        // Short: held while others run.
+        assert!(!admits(1, Some(reserve), reserve));
+        assert!(!admits(12, Some(GIB), reserve));
+        // Off, or the system did not answer: not held.
+        assert!(admits(12, Some(0), 0));
+        assert!(admits(12, None, reserve));
     }
 
     #[test]

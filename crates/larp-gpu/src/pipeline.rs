@@ -947,6 +947,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod crashes;
 mod created;
 pub(crate) mod host;
 mod make;
@@ -974,6 +975,13 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// For the process's unhandled-exception report, on the faulting thread:
+/// records the pipeline this thread was compiling if the fault is in the
+/// driver (`crashes`), so later runs leave it out.
+pub fn note_crash(location: &str) {
+    crashes::note_crash(location);
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):

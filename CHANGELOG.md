@@ -3,6 +3,32 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- A crash of the driver's shader compiler (AMD `amdxc64.dll`, exit -1073741819) no longer ends every start at the
+  same place: the crash report names the pipeline the crashing thread was compiling, writes it to
+  `compiler-crashes.txt` beside the pipeline cache, and later starts leave it out. Found on an RX 9070 (driver
+  32.0.32029.2010), where compute program `c1eee35dbc50a9ef` crashed the compiler a few seconds into every start.
+  `LARP_COMPILER_CRASHES=retry` tries them again, `0` turns it off.
+- A build tree's replacement shaders (`target\shader-replace`) are found from `target\release\larp.exe` too.
+- A missing Agility SDK runtime (`D3D12\D3D12Core.dll`) is named in the log instead of only "skipping adapter".
+- Pipeline workers no longer start more driver compiles than free memory allows: up to 24 ran side by side
+  whatever the memory, which can crash AMD's shader compiler (`LLVM ERROR: out of memory`, 0xC0000409) during
+  the first compilation. A compile a draw waits for always starts and one always runs, so compiles slow down but
+  never stop. `LARP_COMPILE_RESERVE_MB` (default 4096, `0` = off). Idea and crash data from LeoIV (Leonardo fork).
+- Keyboard and mouse (`LARP_CONTROLS=mnk`): keys as this title uses its buttons, checked in game: Space jumps (A),
+  Shift sprints (X), M opens the map (View), V switches first and third person (as F7); in the driver's seat W and S
+  are throttle and brake (the triggers) and Space the handbrake. Darner's mode (`LARP_MNK=1`): E is interact.
+  Mouse camera twice as fast by default (`[` and `]` change it in game).
+- Key-cap prompts show the keys the bindings use (they showed the stand-in pad's: Shift for Enter, E for cover), and
+  `LARP_PROMPTS=auto` shows key caps when no controller is connected, as documented.
+- `LARP_FRAME_RATE`: `unlimited` is the title's highest cap, 60 (the title falls back to 30 for any value but 30,
+  40 and 60).
+- `LARP_CAPTURE` makes its folder when missing.
+- `docs/environment-variables.md`: `LARP_PRELOAD_THREADS` was listed twice, once with a memory cap the code does
+  not have.
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.

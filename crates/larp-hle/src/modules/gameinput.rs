@@ -36,6 +36,18 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Whether an XInput pad (an Xbox controller, or a pad a remapper presents
+/// as one) is connected in any of the four slots, asked once now.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4).any(|slot| {
+        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        // SAFETY: a sized structure the call fills in.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
 /// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
@@ -294,9 +306,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    const KEYS: [(u8, u32); 12] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
+        // V switches first and third person as F7 does (the PC key for it).
+        (b'V', menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),

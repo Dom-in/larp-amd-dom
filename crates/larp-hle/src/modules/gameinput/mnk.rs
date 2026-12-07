@@ -47,7 +47,7 @@ use super::{
 };
 use crate::mousehook::{self, VehicleSeat};
 
-const DEFAULT_MOUSE_SENS: f32 = 0.0015;
+const DEFAULT_MOUSE_SENS: f32 = 0.003;
 const MIN_MOUSE_SENS: f32 = 0.00005;
 const MAX_MOUSE_SENS: f32 = 0.05;
 const DEFAULT_WHEEL_SENS: f32 = 0.008;
@@ -277,20 +277,20 @@ MoveLeft = A
 MoveRight = D
 RT = Mouse1
 LT = Mouse2
-A = Shift, Enter
+A = Space, Enter
 B = R, Backspace
-X = Space
+X = Shift
 Y = F
 LB = Tab
 RB = Q
 LS = Ctrl
 RS = Mouse3
 Menu = Esc
-View = V
+View = M
 DpadUp = Up
 DpadDown = Down
 DpadLeft = Left
-DpadRight = Right
+DpadRight = Right, E
 ";
 
 struct Bindings {
@@ -902,14 +902,17 @@ mod tests {
     #[test]
     fn darners_default_file_parses() {
         let b = parse(DEFAULT_BINDINGS).unwrap();
-        assert!(b.buttons.contains(&(0x20, X)));
+        // This title: Space jumps (A), Shift sprints (X).
+        assert!(b.buttons.contains(&(0x20, A)));
+        assert!(b.buttons.contains(&(0x10, X)));
         assert_eq!(b.axes[5], vec![b'W']);
     }
 
     #[test]
     fn a_bound_key_drives_only_its_binding() {
-        // Space is A in the table and X in the file: X alone.
-        let pad = stand_in_pad(&held(&[0x20]), VehicleSeat::None);
+        // Left Shift is the left stick's click in the table and X in the
+        // file: X alone.
+        let pad = stand_in_pad(&held(&[0xA0]), VehicleSeat::None);
         assert_eq!(pad.buttons, X);
     }
 

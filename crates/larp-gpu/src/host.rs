@@ -660,6 +660,20 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Commit the system has left in bytes (`ullAvailPageFile`: RAM plus page
+/// file not yet promised to any process), from `GlobalMemoryStatusEx`. When
+/// this runs out, allocations fail everywhere, including inside the driver's
+/// shader compiler (`LLVM ERROR: out of memory` on AMD).
+pub(crate) fn available_commit() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullAvailPageFile)
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -2064,6 +2078,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                         error = %e,
                         "host device: skipping adapter (D3D12CreateDevice failed)"
                     );
+                    // D3D12_ERROR_INVALID_REDIST: larp.exe asks for the Agility
+                    // SDK in `D3D12\` beside it (`agility.rs`), and it is not there.
+                    if e.code().0 as u32 == 0x887E_0003 {
+                        tracing::error!(
+                            "host device: the D3D12 runtime larp needs is missing: put D3D12Core.dll and \
+                             d3d12SDKLayers.dll of the NuGet package Microsoft.Direct3D.D3D12 1.620.2 \
+                             (build/native/bin/x64) into a `D3D12` folder beside larp.exe (the package's bin\\D3D12)"
+                        );
+                    }
                     last_err = Some(e);
                 }
             }

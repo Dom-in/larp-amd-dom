@@ -295,6 +295,9 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         chunk(&mut png, b"IDAT", idat);
         chunk(&mut png, b"IEND", &[]);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         match std::fs::write(&path, png) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),

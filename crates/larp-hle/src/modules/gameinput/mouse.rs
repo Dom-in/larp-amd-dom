@@ -186,7 +186,7 @@ fn load_config() -> &'static Bindings {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
-            .unwrap_or(1.0);
+            .unwrap_or(2.0);
         let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
             .is_ok_and(|v| v.trim() == "1");
@@ -273,17 +273,21 @@ fn load_config() -> &'static Bindings {
         // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
         let mut buttons: Vec<(u8, u32)> = Vec::new();
         let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-            for vk in key_for(names, default) {
+            for vk in key_for(names, default).into_iter().filter(|&vk| vk != 0) {
                 buttons.push((vk, bit));
             }
         };
         push_bind(&["menu", "start"], 0x1B, MENU);
         push_bind(&["pause"], b'P', MENU);
-        push_bind(&["view", "back", "select"], b'V', VIEW);
-        push_bind(&["map"], b'M', MENU);
-        push_bind(&["a", "sprint"], 0x10, A);
+        // This title: A jumps (and confirms in menus), X sprints, View
+        // opens the map. V is the layer's first-person switch
+        // (`gameinput::menu_input`), so View has no key unless the file
+        // gives it one.
+        push_bind(&["view", "back", "select"], 0, VIEW);
+        push_bind(&["map"], b'M', VIEW);
+        push_bind(&["a", "jump"], 0x20, A);
         push_bind(&["confirm"], 0x0D, A);
-        push_bind(&["x", "jump"], 0x20, X);
+        push_bind(&["x", "sprint"], 0x10, X);
         push_bind(&["b", "reload"], b'R', B);
         push_bind(&["cancel"], 0x08, B);
         push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -323,6 +327,47 @@ fn load_config() -> &'static Bindings {
             move_right: single_key(&["moveright", "move_right"], b'D'),
         }
     })
+}
+
+/// The keys (virtual keys, first choice first) this mode's bindings
+/// (`controls.ini`, else the defaults) press each control with, for the
+/// key-cap prompts: the prompts then show the keys the player presses, not
+/// the stand-in pad's. Fire and aim are the mouse buttons first.
+pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as P;
+    let b = load_config();
+    let bits = [
+        (P::A, A),
+        (P::B, B),
+        (P::X, super::X),
+        (P::Y, super::Y),
+        (P::Menu, MENU),
+        (P::View, super::VIEW),
+        (P::LeftShoulder, LEFT_SHOULDER),
+        (P::RightShoulder, RIGHT_SHOULDER),
+        (P::LeftStick, LEFT_STICK),
+        (P::RightStick, RIGHT_STICK),
+        (P::Up, super::UP),
+        (P::Down, DOWN),
+        (P::Left, LEFT),
+        (P::Right, RIGHT),
+    ];
+    let mut out: Vec<(P, Vec<u8>)> = bits
+        .iter()
+        .map(|&(control, bit)| {
+            // Keys pressing it, the named action's key before the extras
+            // (Enter for A, the number row for the d-pad).
+            let keys = b.buttons.iter().filter(|&&(_, x)| x == bit).map(|&(vk, _)| vk).collect();
+            (control, keys)
+        })
+        .collect();
+    out.push((P::LeftTrigger, vec![0x02, b.left_trigger_vk]));
+    out.push((P::RightTrigger, vec![0x01, b.right_trigger_vk]));
+    out.push((P::LeftStickUp, vec![b.move_up]));
+    out.push((P::LeftStickDown, vec![b.move_down]));
+    out.push((P::LeftStickLeft, vec![b.move_left]));
+    out.push((P::LeftStickRight, vec![b.move_right]));
+    out
 }
 
 pub fn mouse_captured() -> bool {
@@ -639,12 +684,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         ry = on(b'I') - on(b'K');
     }
 
+    // In the driver's seat the title drives with the triggers: W is the
+    // throttle (RT), S the brake and reverse (LT), Space the handbrake (RB);
+    // the stick steers only.
+    let driving = crate::mousehook::vehicle_seat() == crate::mousehook::VehicleSeat::Driver;
+    let (left_trigger, right_trigger, left_y) = if driving {
+        if on(cfg.move_up) != 0.0 || on(0x20) != 0.0 || on(cfg.move_down) != 0.0 {
+            buttons &= !A;
+        }
+        if on(0x20) != 0.0 {
+            buttons |= RIGHT_SHOULDER;
+        }
+        (left_trigger.max(on(cfg.move_down)), right_trigger.max(on(cfg.move_up)), 0.0)
+    } else {
+        (left_trigger, right_trigger, on(cfg.move_up) - on(cfg.move_down))
+    };
+
     PadState {
         buttons,
         left_trigger,
         right_trigger,
         left_x: on(cfg.move_right) - on(cfg.move_left),
-        left_y: on(cfg.move_up) - on(cfg.move_down),
+        left_y,
         right_x: rx,
         right_y: ry,
     }
