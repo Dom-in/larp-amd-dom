@@ -26,6 +26,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `LARP_FRAME_RATE`: `unlimited` is the title's highest cap, 60 (the title falls back to 30 for any value but 30,
   40 and 60).
 - `LARP_CAPTURE` makes its folder when missing.
+- `LARP_UPSCALER_SCALE` takes the mode names (`quality`, `performance`, ...) as well as numbers; before, a name was
+  ignored and the title's own render size was used.
+- `LARP_RAY_TRACING=0`: ray tracing off, to compare the frame rate (on by default).
 - `docs/environment-variables.md`: `LARP_PRELOAD_THREADS` was listed twice, once with a memory cap the code does
   not have.
 

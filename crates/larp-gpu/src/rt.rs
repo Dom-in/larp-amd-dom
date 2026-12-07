@@ -219,6 +219,14 @@ fn made() -> Option<&'static Ready> {
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    // `LARP_RAY_TRACING=0`: as on a card without tier 1.1 (no structures,
+    // the programs' ray queries dropped), to compare the frame rate.
+    if std::env::var("LARP_RAY_TRACING")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        tracing::info!("host ray tracing: off (LARP_RAY_TRACING=0)");
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
