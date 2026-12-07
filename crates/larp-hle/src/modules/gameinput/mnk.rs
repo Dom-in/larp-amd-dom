@@ -32,7 +32,7 @@
 //! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
 //! the pad when a host pad is in use as well.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -277,25 +277,28 @@ MoveLeft = A
 MoveRight = D
 RT = Mouse1
 LT = Mouse2
-A = Space, Enter
+Sprint = Shift
+A = Enter
 B = R, Backspace
-X = Shift
+X = Space
 Y = F
-LB = Tab
+LB = Tab, WheelUp, WheelDown
 RB = Q
-LS = Ctrl
+LS = Ctrl, C
 RS = Mouse3
 Menu = Esc
 View = M
 DpadUp = Up
 DpadDown = Down
-DpadLeft = Left
+DpadLeft = G, Left
 DpadRight = Right, E
 ";
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
+    /// `Sprint = <keys>`: held, they tap A (this title sprints by tapping A, as GTA V did).
+    sprint: Vec<u8>,
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -338,6 +341,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
         axes: Default::default(),
+        sprint: Vec::new(),
     };
     // A byte-order mark (Notepad, PowerShell 5's `Set-Content -Encoding utf8`) is no binding.
     let file = file.strip_prefix('\u{feff}').unwrap_or(file);
@@ -350,14 +354,18 @@ fn parse(file: &str) -> Result<Bindings, String> {
         let (out, input) = line.split_once('=').ok_or_else(err)?;
         let out = out.trim();
         // The old stick mode's setting; the native mouse has its own.
-        if out.eq_ignore_ascii_case("Sensitivity") {
+        // Settings of other builds' files (GIMZZY's): the sprint is always tapped here, the
+        // native mouse has its own switches.
+        if ["Sensitivity", "SprintMode", "NativeAim", "InvertY", "MenuMouse"].iter().any(|n| out.eq_ignore_ascii_case(n)) {
             continue;
         }
         let keys = input
             .split(',')
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some((_, bit)) = BUTTON_NAMES
+        if out.eq_ignore_ascii_case("Sprint") {
+            b.sprint.extend(keys);
+        } else if let Some((_, bit)) = BUTTON_NAMES
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
@@ -413,6 +421,7 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
             parse(DEFAULT_BINDINGS).unwrap_or(Bindings {
                 buttons: Vec::new(),
                 axes: Default::default(),
+                sprint: Vec::new(),
             })
         }
     }
@@ -540,7 +549,7 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             0.0
         }
     };
-    let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
+    let rebound = |vk: u8| b.buttons.iter().map(|&(key, _)| key).chain(b.sprint.iter().copied()).any(|key| same_key(key, vk));
     let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -680,7 +689,22 @@ pub(crate) fn on_raw_input(lparam: isize) {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
     }
+    // SAFETY: the button fields of a mouse's data (flags in the low 16 bits, data in the high).
+    let buttons = unsafe { mouse.Anonymous.ulButtons };
+    if buttons & 0x0400 != 0 {
+        // RI_MOUSE_WHEEL: a tick holds WheelUp or WheelDown for a moment.
+        let delta = (buttons >> 16) as u16 as i16;
+        let key: u64 = if delta > 0 { 0x0E } else { 0x0F };
+        WHEEL_KEY.store(key | ((now_us() + WHEEL_HOLD_US) << 8), Ordering::Relaxed);
+    }
 }
+
+/// The wheel key held after a tick (`WheelUp` 0x0E, `WheelDown` 0x0F) and until when, in µs
+/// (key | until << 8); 0 for none.
+static WHEEL_KEY: AtomicU64 = AtomicU64::new(0);
+const WHEEL_HOLD_US: u64 = 150_000;
+/// A tapped sprint: A down this long, then up as long.
+const SPRINT_TAP_US: u64 = 70_000;
 
 /// Keeps the cursor inside the window's client area (1 px in).
 pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
@@ -864,11 +888,33 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
+    let wheel = WHEEL_KEY.load(Ordering::Relaxed);
+    let with_wheel;
+    let keys = if wheel != 0 && now_us() < wheel >> 8 {
+        let mut v = keys.to_vec();
+        v.push(KeyState { virtual_key: (wheel & 0xff) as u8, ..Default::default() });
+        with_wheel = v;
+        &with_wheel[..]
+    } else {
+        keys
+    };
     let k = stand_in_pad(keys, seat);
     let m = mouse_pad(seat);
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    let mut buttons = k.buttons | m.buttons;
+    // Sprint keys held: A tapped on and off.
+    let b = &*BINDINGS;
+    if b.sprint.iter().any(|&vk| keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key)))
+        && (now_us() / SPRINT_TAP_US) % 2 == 0
+    {
+        buttons |= A;
+    }
+    // In the driver's seat Space is the handbrake (RB), not jump.
+    if seat == VehicleSeat::Driver && keys.iter().any(|k| k.virtual_key == 0x20) {
+        buttons = (buttons & !(A | X)) | RIGHT_SHOULDER;
+    }
     PadState {
-        buttons: k.buttons | m.buttons,
+        buttons,
         left_trigger: further(k.left_trigger, m.left_trigger),
         right_trigger: further(k.right_trigger, m.right_trigger),
         left_x: k.left_x,
@@ -902,18 +948,22 @@ mod tests {
     #[test]
     fn darners_default_file_parses() {
         let b = parse(DEFAULT_BINDINGS).unwrap();
-        // This title: Space jumps (A), Shift sprints (X).
-        assert!(b.buttons.contains(&(0x20, A)));
-        assert!(b.buttons.contains(&(0x10, X)));
+        // GTA V PC layout: Space jumps (X), Shift sprints by tapping A.
+        assert!(b.buttons.contains(&(0x20, X)));
+        assert_eq!(b.sprint, vec![0x10]);
+        assert!(b.buttons.contains(&(0x0E, LEFT_SHOULDER)));
         assert_eq!(b.axes[5], vec![b'W']);
     }
 
     #[test]
     fn a_bound_key_drives_only_its_binding() {
-        // Left Shift is the left stick's click in the table and X in the
-        // file: X alone.
+        // Left Shift is the left stick's click in the table and the sprint in
+        // the file: not the stick's click (the sprint's taps come in `pad`).
         let pad = stand_in_pad(&held(&[0xA0]), VehicleSeat::None);
-        assert_eq!(pad.buttons, X);
+        assert_eq!(pad.buttons & LEFT_STICK, 0);
+        // C is the right trigger in the table and crouch in the file.
+        let pad = stand_in_pad(&held(&[b'C']), VehicleSeat::None);
+        assert_eq!((pad.buttons & LEFT_STICK != 0, pad.right_trigger), (true, 0.0));
     }
 
     #[test]

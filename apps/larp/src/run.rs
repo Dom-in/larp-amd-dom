@@ -147,8 +147,11 @@ pub fn run(
         };
         // Key caps name the keys the player presses: the bindings of the
         // mouse and keyboard in use (`controls.ini`), not the stand-in pad's.
-        if style == Some(larp_game::prompts::Style::KeyCaps) && !larp_hle::modules::gameinput::mnk::enabled() {
-            larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+        if style == Some(larp_game::prompts::Style::KeyCaps) {
+            // Darner's mode (`LARP_MNK=1`) has its own bindings; else the controls.ini ones.
+            let keys = larp_hle::modules::gameinput::mnk::prompt_keys()
+                .unwrap_or_else(larp_hle::modules::gameinput::mouse::bound_keys);
+            larp_game::prompts::use_bound_keys(keys);
         }
         if let Some(style) = style {
             let label = match style {

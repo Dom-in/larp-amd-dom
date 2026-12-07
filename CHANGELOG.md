@@ -29,6 +29,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `LARP_UPSCALER_SCALE` takes the mode names (`quality`, `performance`, ...) as well as numbers; before, a name was
   ignored and the title's own render size was used.
 - `LARP_RAY_TRACING=0`: ray tracing off, to compare the frame rate (on by default).
+- Mouse and keyboard, Darner's mode (`LARP_MNK=1`, the direct 1:1 mouse camera): GTA V PC layout by default
+  (Shift sprints by tapping A, Space jumps, Ctrl or C crouch, G grenade, Tab or the mouse wheel the weapon wheel,
+  M map, V first person); the mouse wheel is read; `Sprint =` and other builds' setting lines load from
+  `bindings.ini`; Space is the handbrake when driving; the key-cap prompts show this mode's keys.
 - `docs/environment-variables.md`: `LARP_PRELOAD_THREADS` was listed twice, once with a memory cap the code does
   not have.
 
